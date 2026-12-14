@@ -575,7 +575,6 @@ dependencies = [
  "diesel_migrations",
  "libsqlite3-sys",
  "metrics",
- "rulite-kernels",
  "serde",
  "tempfile",
  "thiserror",
@@ -734,11 +733,6 @@ dependencies = [
  "hashbrown 0.16.1",
  "thiserror",
 ]
-
-[[package]]
-name = "rulite-kernels"
-version = "0.1.0"
-source = "git+https://github.com/AIKitLLC/rul-sqlite?rev=b254592b6a29ce7afd4150eb2bbd7a9f671754b6#b254592b6a29ce7afd4150eb2bbd7a9f671754b6"
 
 [[package]]
 name = "rustix"

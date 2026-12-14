@@ -1,9 +1,38 @@
+// Vendored and adapted from `crates/kernels` (`rulite-kernels`) in
+// `AIKitLLC/rul-sqlite` (https://github.com/AIKitLLC/rul-sqlite, commit
+// b254592b6a29ce7afd4150eb2bbd7a9f671754b6).
+//
+// Upstream license notice (`LICENSE-MIT` at that revision):
+//
+// MIT License
+//
+// Copyright (c) 2026 AI Kit LLC
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
 //! Minimal single-pass columnar compute kernels for the optional
 //! `rulite-snapshot` backend.
 //!
 //! Adapted from `rulite-kernels` in `AIKitLLC/rul-sqlite`
 //! (<https://github.com/AIKitLLC/rul-sqlite>, commit
-//! `b254592b6a29ce7afd4150eb2bbd7a9f671754b6`), licensed under the MIT License.
+//! `b254592b6a29ce7afd4150eb2bbd7a9f671754b6`), Copyright (c) 2026 AI Kit LLC,
+//! licensed under the MIT License (full notice above).
 //! Vendored here so `metrics-sqlite` has no git-only dependency and remains
 //! publishable to crates.io.
 

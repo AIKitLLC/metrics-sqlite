@@ -1,3 +1,6 @@
+// diesel 2.3's `#[derive(QueryableByName)]` expansion triggers this lint on rustc >= 1.100.
+#![allow(clippy::redundant_field_names)]
+
 //! Optional rullite snapshot backend (feature `rulite-snapshot`).
 //!
 //! EXPERIMENTAL — SQLite remains the storage engine, the write path
@@ -474,5 +477,94 @@ mod tests {
             fnv1a_feed_export_row(&mut rev_hash, r.id, r.timestamp, &r.key, r.value);
         }
         assert_ne!(snap_hash, rev_hash);
+    }
+
+    #[derive(QueryableByName)]
+    struct LeftJoinSummaryRow {
+        #[diesel(sql_type = SqlText)]
+        key: String,
+        #[diesel(sql_type = BigInt)]
+        c: i64,
+        #[diesel(sql_type = Double)]
+        s: f64,
+        #[diesel(sql_type = Double)]
+        a: f64,
+        #[diesel(sql_type = Double)]
+        mn: f64,
+        #[diesel(sql_type = Double)]
+        mx: f64,
+    }
+
+    #[test]
+    fn orphan_key_samples_match_sqlite_left_join_in_summaries() {
+        let mut conn = setup_mem_db();
+        diesel::sql_query("INSERT INTO metric_keys (id, key) VALUES (1, 'cpu'), (10, 'mem')")
+            .execute(&mut conn)
+            .unwrap();
+
+        // Include two orphan key IDs (5 between 1 and 10, and 999 after 10)
+        // so both ordering by i64 `metric_key_id` and `key#<id>` fallback labels
+        // are exercised in whole-table and windowed summaries.
+        for (ts, kid, val) in [
+            (100.0, 1, 10.0),
+            (110.0, 5, 25.0),
+            (120.0, 10, 40.0),
+            (130.0, 5, 35.0),
+            (140.0, 999, 80.0),
+            (200.0, 1, 90.0),
+        ] {
+            diesel::sql_query(format!(
+                "INSERT INTO metrics (timestamp, metric_key_id, value) VALUES ({ts}, {kid}, {val})"
+            ))
+            .execute(&mut conn)
+            .unwrap();
+        }
+
+        let snap = RuliteSnapshot::from_connection(&mut conn).unwrap();
+
+        let sql_all: Vec<LeftJoinSummaryRow> = diesel::sql_query(
+            "SELECT COALESCE(k.key, 'key#' || m.metric_key_id) AS key, \
+             COUNT(*) AS c, SUM(m.value) AS s, AVG(m.value) AS a, \
+             MIN(m.value) AS mn, MAX(m.value) AS mx \
+             FROM metrics m \
+             LEFT JOIN metric_keys k ON m.metric_key_id = k.id \
+             GROUP BY m.metric_key_id \
+             ORDER BY m.metric_key_id",
+        )
+        .load(&mut conn)
+        .unwrap();
+
+        let snap_all = snap.summary_by_key();
+        assert_eq!(snap_all.len(), sql_all.len());
+        for (sql, (name, agg)) in sql_all.iter().zip(snap_all.iter()) {
+            assert_eq!(&sql.key, name);
+            assert_eq!(sql.c, agg.count);
+            assert_eq!(sql.s, agg.sum);
+            assert_eq!(sql.a, agg.avg().unwrap());
+            assert_eq!(sql.mn, agg.min.unwrap());
+            assert_eq!(sql.mx, agg.max.unwrap());
+        }
+
+        let sql_win: Vec<LeftJoinSummaryRow> = diesel::sql_query(
+            "SELECT COALESCE(k.key, 'key#' || m.metric_key_id) AS key, \
+             COUNT(*) AS c, SUM(m.value) AS s, AVG(m.value) AS a, \
+             MIN(m.value) AS mn, MAX(m.value) AS mx \
+             FROM metrics m \
+             LEFT JOIN metric_keys k ON m.metric_key_id = k.id \
+             WHERE m.timestamp >= 105.0 AND m.timestamp <= 150.0 \
+             GROUP BY m.metric_key_id \
+             ORDER BY m.metric_key_id",
+        )
+        .load(&mut conn)
+        .unwrap();
+
+        let snap_win = snap.window_summary_by_key(105.0, 150.0);
+        assert_eq!(snap_win.len(), sql_win.len());
+        for (sql, (name, agg)) in sql_win.iter().zip(snap_win.iter()) {
+            assert_eq!(&sql.key, name);
+            assert_eq!(sql.c, agg.count);
+            assert_eq!(sql.s, agg.sum);
+            assert_eq!(sql.a, agg.avg().unwrap());
+        }
     }
 }
