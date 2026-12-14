@@ -137,6 +137,10 @@ mod maintenance;
 mod metrics_db;
 mod models;
 mod recorder;
+#[cfg(feature = "rulite-snapshot")]
+mod rulite_kernels;
+#[cfg(feature = "rulite-snapshot")]
+pub mod rulite_snapshot;
 mod schema;
 
 use crate::metrics_db::query;

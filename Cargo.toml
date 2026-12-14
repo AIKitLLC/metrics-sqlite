@@ -34,8 +34,13 @@ tempfile = "3"
 [features]
 default = []
 log_dropped_metrics = []
+rulite-snapshot = []
 export_csv = ["csv", "serde/derive"]
 import_csv = ["csv", "serde/derive"]
+
+[[example]]
+name = "rulite_bench"
+required-features = ["rulite-snapshot"]
 
 [[example]]
 name = "export_csv"

@@ -25,5 +25,7 @@ jobs:
         run: cargo build --all --all-features
       - name: Run tests
         run: cargo test --verbose
+      - name: Run tests (all features)
+        run: cargo test --verbose --all-features
       - name: Run Clippy
         run: cargo clippy --all-targets --all-features
