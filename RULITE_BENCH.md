@@ -7,14 +7,21 @@ behaviour when the feature is off.**
 
 ## What was added
 
+- `src/rulite_kernels.rs` — minimal single-pass columnar compute
+  kernels adapted from `rulite-kernels` in
+  [AIKitLLC/rul-sqlite](https://github.com/AIKitLLC/rul-sqlite)
+  (MIT-licensed, vendored so `metrics-sqlite` has no git-only
+  dependency and passes `cargo package --list`).
 - `src/rulite_snapshot.rs` — loads a one-time columnar snapshot of
-  the `metrics` table (timestamp / metric_key_id / value as
-  parallel `f64` columns) through the crate's existing diesel
-  connection (no second SQLite binding is linked) and answers
-  summary analytics with the `rulite-kernels` single-pass kernels
-  from [rullite](https://github.com/AIKitLLC/rul-sqlite):
-  per-key COUNT/SUM/AVG/MIN/MAX, per-key window averages, and the
-  export materialisation (join + timestamp order, checksum form).
+  the `metrics` table (row `id`, `timestamp`, dense `u32` key codes
+  mapped losslessly in ascending `i64` `metric_key_id` order with
+  reverse lookup to `i64` / `key`, and `value`) through the crate's
+  existing diesel connection (no second SQLite binding is linked)
+  and answers summary analytics: per-key COUNT/SUM/AVG/MIN/MAX,
+  per-key window averages, and export materialisation (`INNER JOIN
+  metric_keys ORDER BY m.timestamp, m.id`, verified via an
+  order-sensitive 64-bit FNV-1a digest over `(id, timestamp, key,
+  value)`).
 - `MetricsDb::rulite_snapshot()` — the integration point.
 - `examples/rulite_bench.rs` — the bench harness below.
 
@@ -25,35 +32,47 @@ session detection, per-key row retrieval (`metrics_for_key`).
 ## Bench discipline
 
 Exact-equality gate **before** timing: the same statements run on
-SQLite (diesel, this crate's stack) and on the snapshot; counts,
-sums, averages, min/max and the export checksum must match
+SQLite (diesel, this crate's stack) and on the snapshot; key names,
+counts, sums, averages, min/max (B1/B2) and the order-sensitive
+64-bit FNV-1a digest over `(id, timestamp, key, value)` with
+`INNER JOIN metric_keys ORDER BY m.timestamp, m.id` (B3) must match
 bit-exactly (dataset uses integer values, exact in f64 in any
 order, partial sums < 2^53). Dataset: 1,000,000 metric rows,
 24 keys, timestamps 0.05 s apart (monotonic with row id, as in
 real metrics streams — disclosed because the export ordering pass
-benefits from it). Medians of 7 runs. Machine: a shared sandbox
-VM (1.5 vCPU class) with other tenants active — absolute numbers
-carry contention variance, so three full runs are reported.
+benefits from it). Medians of 7 runs.
+
+### Machine spec (current run)
+
+- **CPU**: Apple M1 Max (10 cores, dedicated local workstation)
+- **RAM**: 32 GB unified memory
+- **OS**: macOS (aarch64-apple-darwin)
+- **Toolchain**: `rustc 1.97.1 (8bab26f4f 2026-07-14)` / `cargo 1.97.1`
+- **Build**: `cargo run --release --example rulite_bench --features rulite-snapshot -- 1000000`
 
 ## Results (1M rows, medians of 7, ms)
 
-| Workload | SQLite run 1 / 2 / 3 | rullite run 1 / 2 / 3 | Speedup range |
-|---|---|---|---|
-| Snapshot load (one-time) | — | 1307 / 887 / 1223 | — |
-| B1 summary by key (GROUP BY all) | 5796 / 2517 / 2502 | 205 / 99 / 101 | **24.9–28.3×** |
-| B2 window avg per key (20% window) | 202 / 319 / 238 | 10.3 / 18.8 / 16.4 | **14.5–19.5×** |
-| B3 export materialisation (join + ORDER BY timestamp) | 1327 / 813 / 603 | 2.9 / 6.1 / 3.0 | **134–452×** |
+| Workload | SQLite (ms) | rullite snapshot (ms) | Speedup |
+|---|---:|---:|---:|
+| Snapshot load (one-time) | — | 226.008 | — |
+| B1 summary by key (`GROUP BY` all + `metric_keys` join) | 760.200 | 10.178 | **74.7×** |
+| B2 window avg per key (20% window + `metric_keys` join) | 88.481 | 4.505 | **19.6×** |
+| B3 export materialisation (`INNER JOIN metric_keys`, `(id, timestamp, key, value)`, FNV-1a 64-bit) | 356.595 | 65.565 | **5.4×** |
 
-Exact-equality gate: **PASS** in all three runs (B1, B2, B3).
+Exact-equality gate: **PASS** (B1 summary + key names, B2 window + key names, B3 `INNER JOIN` export FNV-1a 64-bit digest).
 
 Reading the numbers honestly:
 
-- The snapshot load (~0.9–1.3 s at 1M rows) is a real cost. It
-  pays off after ~1 B1-shaped query, but for a single small query
-  SQLite is the right tool — which is why SQLite stays default.
-- B3's rullite figure is dominated by an adaptive sort over
-  timestamp-monotonic data; treat the low end of the range as the
-  conservative claim.
+- The snapshot load (~226 ms at 1M rows on Apple M1 Max) is a real
+  cost. It pays off after ~1 B1-shaped query (`ceil(load / (t_b1 - t_s1)).max(1)`),
+  but for a single small query SQLite is the right tool — which is
+  why SQLite stays default.
+- B3 now performs the full `INNER JOIN metric_keys` and materialises
+  `(id, timestamp, key, value)` in `ORDER BY m.timestamp, m.id`
+  order through a non-commutative 64-bit FNV-1a digest (matching
+  `export_to_csv`'s shape), rather than a commutative float sum.
+  The resulting 5.4× speedup is materially more conservative and
+  honest than the earlier non-joining float checksum.
 - These are scan/aggregate shapes — rullite's home terrain.
   Point lookups and writes were not measured because they are not
   part of the proposal; they stay on SQLite.

@@ -14,13 +14,16 @@
 use std::time::Instant;
 
 use diesel::prelude::*;
-use diesel::sql_types::{BigInt, Double};
+use diesel::sql_types::{BigInt, Double, Text};
 use metrics_sqlite::MetricsDb;
+use metrics_sqlite::rulite_snapshot::{FNV1A_64_OFFSET_BASIS, fnv1a_feed_export_row};
 
 #[derive(QueryableByName, Debug, Clone, PartialEq)]
 struct AggRow {
     #[diesel(sql_type = BigInt)]
     metric_key_id: i64,
+    #[diesel(sql_type = Text)]
+    key: String,
     #[diesel(sql_type = BigInt)]
     c: i64,
     #[diesel(sql_type = Double)]
@@ -37,6 +40,8 @@ struct AggRow {
 struct WinRow {
     #[diesel(sql_type = BigInt)]
     metric_key_id: i64,
+    #[diesel(sql_type = Text)]
+    key: String,
     #[diesel(sql_type = BigInt)]
     c: i64,
     #[diesel(sql_type = Double)]
@@ -45,10 +50,14 @@ struct WinRow {
 
 #[derive(QueryableByName, Debug)]
 struct ExportRow {
+    #[diesel(sql_type = BigInt)]
+    id: i64,
+    #[diesel(sql_type = Double)]
+    timestamp: f64,
+    #[diesel(sql_type = Text)]
+    key: String,
     #[diesel(sql_type = Double)]
     value: f64,
-    #[diesel(sql_type = BigInt)]
-    metric_key_id: i64,
 }
 
 fn median(mut v: Vec<f64>) -> f64 {
@@ -71,8 +80,10 @@ fn main() -> anyhow::Result<()> {
     {
         let mut conn = SqliteConnection::establish(&path_str)?;
         diesel::sql_query("CREATE TABLE metrics (id integer NOT NULL primary key autoincrement, timestamp real NOT NULL, metric_key_id integer NOT NULL, value integer NOT NULL)").execute(&mut conn)?;
-        diesel::sql_query("CREATE INDEX metrics_timestamp_idx ON metrics (timestamp)").execute(&mut conn)?;
-        diesel::sql_query("CREATE INDEX metrics_key_id_idx ON metrics (metric_key_id)").execute(&mut conn)?;
+        diesel::sql_query("CREATE INDEX metrics_timestamp_idx ON metrics (timestamp)")
+            .execute(&mut conn)?;
+        diesel::sql_query("CREATE INDEX metrics_key_id_idx ON metrics (metric_key_id)")
+            .execute(&mut conn)?;
         diesel::sql_query("CREATE TABLE metric_keys (id integer NOT NULL primary key autoincrement, key text NOT NULL, unit text, description text)").execute(&mut conn)?;
         // Mark the crate's migrations as already applied (the DDL
         // above is their final state) so MetricsDb::new does not
@@ -92,39 +103,54 @@ fn main() -> anyhow::Result<()> {
              SELECT 1700000000.0 + x * 0.05, (x % 24) + 1, (x * 48271) % 1000 FROM n"
         ))
         .execute(&mut conn)?;
-        println!("dataset: {rows} rows, 24 keys, generated in {:?}", t_gen.elapsed());
+        println!(
+            "dataset: {rows} rows, 24 keys, generated in {:?}",
+            t_gen.elapsed()
+        );
     }
 
     let mut conn = SqliteConnection::establish(&path_str)?;
-    let (w0, w1) = (1700000000.0 + rows as f64 * 0.05 * 0.4, 1700000000.0 + rows as f64 * 0.05 * 0.6);
+    let (w0, w1) = (
+        1700000000.0 + rows as f64 * 0.05 * 0.4,
+        1700000000.0 + rows as f64 * 0.05 * 0.6,
+    );
 
     // --- baseline queries (SQLite via diesel, this crate's stack)
     let b1 = |conn: &mut SqliteConnection| -> anyhow::Result<Vec<AggRow>> {
         Ok(diesel::sql_query(
-            "SELECT metric_key_id, COUNT(*) AS c, SUM(value) AS s, AVG(value) AS a, \
-             MIN(value) AS mn, MAX(value) AS mx FROM metrics GROUP BY metric_key_id \
-             ORDER BY metric_key_id",
+            "SELECT m.metric_key_id, k.key, COUNT(*) AS c, SUM(m.value) AS s, AVG(m.value) AS a, \
+             MIN(m.value) AS mn, MAX(m.value) AS mx \
+             FROM metrics m \
+             INNER JOIN metric_keys k ON m.metric_key_id = k.id \
+             GROUP BY m.metric_key_id, k.key \
+             ORDER BY m.metric_key_id",
         )
         .load(conn)?)
     };
     let b2 = |conn: &mut SqliteConnection| -> anyhow::Result<Vec<WinRow>> {
         Ok(diesel::sql_query(format!(
-            "SELECT metric_key_id, COUNT(*) AS c, AVG(value) AS a FROM metrics \
-             WHERE timestamp >= {w0} AND timestamp <= {w1} GROUP BY metric_key_id \
-             ORDER BY metric_key_id"
+            "SELECT m.metric_key_id, k.key, COUNT(*) AS c, AVG(m.value) AS a \
+             FROM metrics m \
+             INNER JOIN metric_keys k ON m.metric_key_id = k.id \
+             WHERE m.timestamp >= {w0} AND m.timestamp <= {w1} \
+             GROUP BY m.metric_key_id, k.key \
+             ORDER BY m.metric_key_id"
         ))
         .load(conn)?)
     };
-    let b3 = |conn: &mut SqliteConnection| -> anyhow::Result<(usize, f64)> {
+    let b3 = |conn: &mut SqliteConnection| -> anyhow::Result<(usize, u64)> {
         let rows: Vec<ExportRow> = diesel::sql_query(
-            "SELECT value, metric_key_id FROM metrics ORDER BY timestamp, id",
+            "SELECT m.id, m.timestamp, k.key, m.value \
+             FROM metrics m \
+             INNER JOIN metric_keys k ON m.metric_key_id = k.id \
+             ORDER BY m.timestamp, m.id",
         )
         .load(conn)?;
-        let mut checksum = 0.0f64;
+        let mut hash = FNV1A_64_OFFSET_BASIS;
         for r in &rows {
-            checksum += r.value + r.metric_key_id as f64;
+            fnv1a_feed_export_row(&mut hash, r.id, r.timestamp, &r.key, r.value);
         }
-        Ok((rows.len(), checksum))
+        Ok((rows.len(), hash))
     };
 
     // --- snapshot load (timed separately, never hidden)
@@ -139,6 +165,11 @@ fn main() -> anyhow::Result<()> {
     let snap1 = snap.summary_by_key();
     assert_eq!(base1.len(), snap1.len(), "gate B1: key count differs");
     for (b, (name, s)) in base1.iter().zip(snap1.iter()) {
+        assert_eq!(
+            b.key, *name,
+            "gate B1 metric_key_id={}: key name",
+            b.metric_key_id
+        );
         assert_eq!(b.c, s.count, "gate B1 {name}: count");
         assert_eq!(b.s, s.sum, "gate B1 {name}: sum");
         assert_eq!(b.a, s.avg().unwrap(), "gate B1 {name}: avg");
@@ -149,12 +180,17 @@ fn main() -> anyhow::Result<()> {
     let snap2 = snap.window_summary_by_key(w0, w1);
     assert_eq!(base2.len(), snap2.len(), "gate B2: key count differs");
     for (b, (name, s)) in base2.iter().zip(snap2.iter()) {
+        assert_eq!(
+            b.key, *name,
+            "gate B2 metric_key_id={}: key name",
+            b.metric_key_id
+        );
         assert_eq!(b.c, s.count, "gate B2 {name}: count");
         assert_eq!(b.a, s.avg().unwrap(), "gate B2 {name}: avg");
     }
     let base3 = b3(&mut conn)?;
     let snap3 = snap.export_checksum();
-    assert_eq!(base3, snap3, "gate B3: export checksum differs");
+    assert_eq!(base3, snap3, "gate B3: export FNV-1a 64-bit digest differs");
     println!("EXACT-EQUALITY GATE: PASS (B1 summary, B2 window, B3 export materialisation)");
 
     // ================= TIMING (medians) =================
@@ -168,25 +204,52 @@ fn main() -> anyhow::Result<()> {
         }
         Ok(median(ts))
     };
-    let t_b1 = time_it(Box::new(|| { b1(&mut conn)?; Ok(()) }))?;
-    let t_s1 = time_it(Box::new(|| { snap.summary_by_key(); Ok(()) }))?;
-    let t_b2 = time_it(Box::new(|| { b2(&mut conn)?; Ok(()) }))?;
-    let t_s2 = time_it(Box::new(|| { snap.window_summary_by_key(w0, w1); Ok(()) }))?;
-    let t_b3 = time_it(Box::new(|| { b3(&mut conn)?; Ok(()) }))?;
-    let t_s3 = time_it(Box::new(|| { snap.export_checksum(); Ok(()) }))?;
+    let t_b1 = time_it(Box::new(|| {
+        b1(&mut conn)?;
+        Ok(())
+    }))?;
+    let t_s1 = time_it(Box::new(|| {
+        snap.summary_by_key();
+        Ok(())
+    }))?;
+    let t_b2 = time_it(Box::new(|| {
+        b2(&mut conn)?;
+        Ok(())
+    }))?;
+    let t_s2 = time_it(Box::new(|| {
+        snap.window_summary_by_key(w0, w1);
+        Ok(())
+    }))?;
+    let t_b3 = time_it(Box::new(|| {
+        b3(&mut conn)?;
+        Ok(())
+    }))?;
+    let t_s3 = time_it(Box::new(|| {
+        snap.export_checksum();
+        Ok(())
+    }))?;
 
     println!("\nmedian of {runs} runs, ms (snapshot load excluded from query times):");
     println!("  snapshot load (one-time)      : {load_ms:9.3}");
     println!("  B1 summary by key  SQLite     : {t_b1:9.3}");
-    println!("  B1 summary by key  rullite    : {t_s1:9.3}   ({:.1}x)", t_b1 / t_s1);
+    println!(
+        "  B1 summary by key  rullite    : {t_s1:9.3}   ({:.1}x)",
+        t_b1 / t_s1
+    );
     println!("  B2 window avg/key  SQLite     : {t_b2:9.3}");
-    println!("  B2 window avg/key  rullite    : {t_s2:9.3}   ({:.1}x)", t_b2 / t_s2);
+    println!(
+        "  B2 window avg/key  rullite    : {t_s2:9.3}   ({:.1}x)",
+        t_b2 / t_s2
+    );
     println!("  B3 export materialise SQLite  : {t_b3:9.3}");
-    println!("  B3 export materialise rullite : {t_s3:9.3}   ({:.1}x)", t_b3 / t_s3);
+    println!(
+        "  B3 export materialise rullite : {t_s3:9.3}   ({:.1}x)",
+        t_b3 / t_s3
+    );
     if t_b1 > t_s1 {
+        let break_even = (load_ms / (t_b1 - t_s1)).ceil().max(1.0) as u64;
         println!(
-            "  break-even for B1-shaped queries: snapshot pays off after ~{:.0} queries",
-            load_ms / (t_b1 - t_s1)
+            "  break-even for B1-shaped queries: snapshot pays off after ~{break_even} queries"
         );
     }
     Ok(())
